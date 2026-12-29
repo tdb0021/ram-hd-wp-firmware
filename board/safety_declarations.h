@@ -108,6 +108,23 @@ bool is_op_active = false;
 int lkas_torq = 1024;
 int steer_type = 3;
 
+// Ram HD ramped speed-spoof state machine
+#define WP_STATE_IDLE 0U
+#define WP_STATE_RAMPING_UP 1U
+#define WP_STATE_READY 2U
+#define WP_STATE_RAMPING_DOWN 3U
+#define WP_TARGET_SPEED_RAW 8320U     // 65 kph * 128
+#define WP_RAMP_STEP_RAW 330U         // 80 mph/s (128.75 kph/s) at 50 Hz 0x11C (~80.10 mph/s, +0.12%)
+#define WP_276_TIMEOUT_FRAMES 25U     // ~0.50 s at 50 Hz 0x11C
+
+uint8_t wp_state = WP_STATE_IDLE;
+bool wp_req_active = false;           // 0x276 byte 4 bit 0
+bool wp_lkas_ctrl_active = false;     // (0x276 byte 3 & 0x07) != 0
+bool wp_have_real_speed = false;
+uint16_t wp_real_speed_raw = 0U;      // last real speed from 0x11C (128 per kph)
+uint16_t wp_fwd_speed_raw = 0U;       // speed currently forwarded to steering module (128 per kph)
+uint16_t wp_276_miss_cnt = 0U;        // 0x11C frames since last 0x276
+
 bool is_oplong_enabled = false;
 int acc_set_speed_kph = 255;
 int acc_set_speed_mph = 255;

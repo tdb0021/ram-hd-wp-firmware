@@ -420,8 +420,9 @@ void can_rx(uint8_t can_number) {
         can_send(&to_send, 0, true);
         can_send(&to_send, 1, true);
       } else if (bus_number == 0){
-        if ((addr != 284) && (addr != 292) && (addr != 324) && (addr != 344) && (addr != 368) && (addr != 514) && (addr != 671) && (addr != 820)) {
-          if((addr == 502) || (addr == 503) || (addr == 626) || (addr == 838)){}
+        if ((addr != 284) && (addr != 292) && (addr != 324) && (addr != 344) && (addr != 368) && (addr != 514) && (addr != 630) && (addr != 671) && (addr != 820)) {
+          // Ram HD: 0x346 (838) is a real ~1 Hz DASM message; do not drop it (502/503/626 are absent on Ram HD)
+          if((addr == 502) || (addr == 503) || (addr == 626)){}
           else if (addr == 571) {
             can_send(&to_send, 2, true);
           }
@@ -455,7 +456,19 @@ void can_rx(uint8_t can_number) {
         if (addr == 284) { //veh_speed
           send_steer_enable_speed(&to_send_mod);
           can_send(&to_send_mod, 2, true);
-         }
+          CAN_FIFOMailBox_TypeDef wp_msg;
+          chrysler_wp_fill(&wp_msg);
+          can_send(&wp_msg, 0, true);
+        }
+        if (addr == 630) { //LKAS_COMMAND 0x276
+          bool state_changed = send_lkas_command_msg(&to_send_mod);
+          can_send(&to_send_mod, 2, true);
+          if (state_changed) {
+            CAN_FIFOMailBox_TypeDef wp_msg;
+            chrysler_wp_fill(&wp_msg);
+            can_send(&wp_msg, 0, true);
+          }
+        }
         if (addr == 292) { //xxx
           send_xxx_apa_signature(&to_send_mod);
           can_send(&to_send_mod, 2, true);
@@ -488,7 +501,6 @@ void can_rx(uint8_t can_number) {
           send_wheel_button_msg(&to_send_mod);
           can_send(&to_send_mod, 1, true);
         }
-        chrysler_wp();
      }
 
      if (bus_number == 1) {

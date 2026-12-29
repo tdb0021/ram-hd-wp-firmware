@@ -31,28 +31,135 @@ static uint8_t fca_compute_checksum(CAN_FIFOMailBox_TypeDef *to_push) {
   return ~checksum;
 }
 
-static void send_steer_enable_speed(CAN_FIFOMailBox_TypeDef *to_fwd){
-  int crc;
-  int kph_factor = 128;
-  int eps_cutoff_speed;
-  int lkas_enable_speed = 65 * kph_factor;
-  int apa_enable_speed = 0 * kph_factor;
-  int veh_speed = GET_BYTE(to_fwd, 4) | GET_BYTE(to_fwd, 5) << 8;
+static void send_steer_enable_speed(CAN_FIFOMailBox_TypeDef *to_fwd) {
+  uint16_t real_speed = (uint16_t)(((uint16_t)GET_BYTE(to_fwd, 4) << 8) | (uint16_t)GET_BYTE(to_fwd, 5));
+  wp_real_speed_raw = real_speed;
+  wp_have_real_speed = true;
 
-  eps_cutoff_speed = veh_speed;
-
-  if(steer_type == 2) {
-    eps_cutoff_speed = apa_enable_speed >> 8 | ((apa_enable_speed << 8) & 0xFFFF);  //2kph with 128 factor
+  // 0x276 request-alive timeout (~0.50 s at 50 Hz 0x11C)
+  if (wp_276_miss_cnt < WP_276_TIMEOUT_FRAMES) {
+    wp_276_miss_cnt += 1U;
   }
-  else if (steer_type == 1) {
-    eps_cutoff_speed = lkas_enable_speed >> 8 | ((lkas_enable_speed << 8) & 0xFFFF);  //65kph with 128 factor
+  if (wp_276_miss_cnt >= WP_276_TIMEOUT_FRAMES) {
+    wp_req_active = false;
+    wp_lkas_ctrl_active = false;
+    is_op_active = false;
+    if ((wp_state == WP_STATE_READY) || (wp_state == WP_STATE_RAMPING_UP)) {
+      if (wp_fwd_speed_raw <= real_speed) {
+        wp_fwd_speed_raw = real_speed;
+        wp_state = WP_STATE_IDLE;
+      } else {
+        wp_state = WP_STATE_RAMPING_DOWN;
+      }
+    }
   }
 
-  to_fwd->RDHR &= 0x00FF0000;  //clear speed and Checksum
-  to_fwd->RDHR |= eps_cutoff_speed;       //replace speed
-  crc = fca_compute_checksum(to_fwd);
-  to_fwd->RDHR |= (((crc << 8) << 8) << 8);   //replace Checksum
-};
+  if (wp_state == WP_STATE_IDLE) {
+    wp_fwd_speed_raw = real_speed;
+  } else if (wp_state == WP_STATE_RAMPING_UP) {
+    uint32_t next_spd = (uint32_t)wp_fwd_speed_raw + WP_RAMP_STEP_RAW;
+    if (next_spd < (uint32_t)real_speed) {
+      next_spd = (uint32_t)real_speed;
+    }
+    if (next_spd >= WP_TARGET_SPEED_RAW) {
+      wp_fwd_speed_raw = (real_speed > WP_TARGET_SPEED_RAW) ? real_speed : (uint16_t)WP_TARGET_SPEED_RAW;
+      wp_state = WP_STATE_READY;
+    } else {
+      wp_fwd_speed_raw = (uint16_t)next_spd;
+    }
+  } else if (wp_state == WP_STATE_READY) {
+    wp_fwd_speed_raw = (real_speed > WP_TARGET_SPEED_RAW) ? real_speed : (uint16_t)WP_TARGET_SPEED_RAW;
+  } else {
+    // WP_STATE_RAMPING_DOWN
+    if ((uint32_t)wp_fwd_speed_raw <= ((uint32_t)real_speed + WP_RAMP_STEP_RAW)) {
+      wp_fwd_speed_raw = real_speed;
+      wp_state = WP_STATE_IDLE;
+    } else {
+      wp_fwd_speed_raw = (uint16_t)(wp_fwd_speed_raw - WP_RAMP_STEP_RAW);
+    }
+  }
+
+  uint32_t spd_rdhr = (((uint32_t)wp_fwd_speed_raw >> 8) & 0xFFU) | (((uint32_t)wp_fwd_speed_raw & 0xFFU) << 8);
+  to_fwd->RDHR &= 0x00FF0000U;  // keep counter (byte 6), clear speed (bytes 4-5) and checksum (byte 7)
+  to_fwd->RDHR |= spd_rdhr;
+  uint8_t crc = fca_compute_checksum(to_fwd);
+  to_fwd->RDHR |= ((uint32_t)crc << 24);
+}
+
+// Ram HD LKAS_COMMAND 0x276 (630): read & clear request bit (byte 4 bit 0), enforce ramp backup guard
+static bool send_lkas_command_msg(CAN_FIFOMailBox_TypeDef *to_fwd) {
+  uint8_t prev_state = wp_state;
+  bool req = (GET_BYTE(to_fwd, 4) & 0x01U) != 0U;
+  bool lkas_ctrl = (GET_BYTE(to_fwd, 3) & 0x07U) != 0U;
+
+  wp_276_miss_cnt = 0U;
+  wp_req_active = req;
+  wp_lkas_ctrl_active = lkas_ctrl;
+  is_op_active = lkas_ctrl;
+
+  if (req) {
+    if (wp_state == WP_STATE_IDLE) {
+      if (wp_have_real_speed && (wp_real_speed_raw >= WP_TARGET_SPEED_RAW)) {
+        wp_fwd_speed_raw = wp_real_speed_raw;
+        wp_state = WP_STATE_READY;
+      } else {
+        wp_fwd_speed_raw = wp_real_speed_raw;
+        wp_state = WP_STATE_RAMPING_UP;
+      }
+    } else if (wp_state == WP_STATE_RAMPING_DOWN) {
+      if (wp_fwd_speed_raw < wp_real_speed_raw) {
+        wp_fwd_speed_raw = wp_real_speed_raw;
+      }
+      if (wp_fwd_speed_raw >= WP_TARGET_SPEED_RAW) {
+        wp_state = WP_STATE_READY;
+      } else {
+        wp_state = WP_STATE_RAMPING_UP;
+      }
+    } else {
+      // WP_STATE_RAMPING_UP or WP_STATE_READY: continue
+    }
+  } else {
+    if (wp_state == WP_STATE_READY) {
+      // Hold until LKAS_CONTROL_BIT is 0 before ramping down
+      if (!lkas_ctrl) {
+        if (wp_fwd_speed_raw <= wp_real_speed_raw) {
+          wp_fwd_speed_raw = wp_real_speed_raw;
+          wp_state = WP_STATE_IDLE;
+        } else {
+          wp_state = WP_STATE_RAMPING_DOWN;
+        }
+      }
+    } else if (wp_state == WP_STATE_RAMPING_UP) {
+      if (wp_fwd_speed_raw <= wp_real_speed_raw) {
+        wp_fwd_speed_raw = wp_real_speed_raw;
+        wp_state = WP_STATE_IDLE;
+      } else {
+        wp_state = WP_STATE_RAMPING_DOWN;
+      }
+    } else {
+      // WP_STATE_IDLE or WP_STATE_RAMPING_DOWN: continue
+    }
+  }
+
+  bool modified = false;
+  if (req) {
+    to_fwd->RDHR &= ~0x00000001U;  // clear request bit (byte 4 bit 0)
+    modified = true;
+  }
+  // Backup guard: while ramping (not ready and not idle), neutralize any active steer command
+  if ((wp_state != WP_STATE_READY) && (wp_state != WP_STATE_IDLE) && lkas_ctrl) {
+    // STEERING_TORQUE = 1024 (0x400 -> byte1[2:0]=4, byte2=0), LKAS_CONTROL_BIT = 0 (byte3[2:0]=0)
+    to_fwd->RDLR &= 0xF800F8FFU;
+    to_fwd->RDLR |= 0x00000400U;
+    modified = true;
+  }
+  if (modified) {
+    to_fwd->RDHR &= 0x00FFFFFFU;  // clear checksum (byte 7)
+    uint8_t crc = fca_compute_checksum(to_fwd);
+    to_fwd->RDHR |= ((uint32_t)crc << 24);
+  }
+  return (wp_state != prev_state);
+}
 
 static void send_trans_apa_signature(CAN_FIFOMailBox_TypeDef *to_fwd){
   int gear_R = 0xB;
@@ -89,7 +196,11 @@ static void send_count_apa_signature(CAN_FIFOMailBox_TypeDef *to_fwd){
 }
 
 static void send_xxx_apa_signature(CAN_FIFOMailBox_TypeDef *to_fwd){
-  to_fwd->RDLR &= 0x00000000;  //clear speed and Checksum
+  // Ram HD: 0x124 is a real 50 Hz truck message (wheel pulse counters), not a Pacifica APA frame.
+  // Only blank it in APA mode (steer_type 2, never selected on Ram HD); otherwise pass through.
+  if (steer_type == 2) {
+    to_fwd->RDLR &= 0x00000000;  //clear speed and Checksum
+  }
 }
 
 static void send_apa_signature(CAN_FIFOMailBox_TypeDef *to_fwd){
@@ -187,22 +298,21 @@ static void send_wheel_button_msg(CAN_FIFOMailBox_TypeDef *to_fwd){
   }
 }
 
-void chrysler_wp(void) {
-  CAN1->sTxMailBox[0].TDLR = 0x00;
-  CAN1->sTxMailBox[0].TDTR = 4;
-  CAN1->sTxMailBox[0].TIR = (0x4FFU << 21) | 1U;
+static void chrysler_wp_fill(CAN_FIFOMailBox_TypeDef *to_send) {
+  to_send->RIR = (0x4FFU << 21) | 1U;
+  to_send->RDTR = 4U;
+  to_send->RDLR = 0xA5U |
+                  ((uint32_t)wp_state << 8) |
+                  ((((uint32_t)wp_fwd_speed_raw >> 8) & 0xFFU) << 16) |
+                  (((uint32_t)wp_fwd_speed_raw & 0xFFU) << 24);
+  to_send->RDHR = 0U;
 }
 
 int default_rx_hook(CAN_FIFOMailBox_TypeDef *to_push) {
   int addr = GET_ADDR(to_push);
   int bus_num = GET_BUS(to_push);
 
-  if ((addr == 658) && (bus_num == 0)) {
-    is_op_active = (GET_BYTE(to_push, 0) >> 4) & 0x1;
-    lkas_torq = ((GET_BYTE(to_push, 0) & 0x7) << 8) | GET_BYTE(to_push, 1);
-    counter_658 += 1;
-  }
-
+  // Ram HD: 0x276 (630) and 0x11C (284) state/timeout are handled in send_lkas_command_msg / send_steer_enable_speed.
   if ((addr == 284) && (bus_num == 0)) {
     if (counter_502 > 0) {
         counter_284_502 += 1;
@@ -211,16 +321,6 @@ int default_rx_hook(CAN_FIFOMailBox_TypeDef *to_push) {
             acc_enabled = false;
             counter_502 = 0;
             counter_284_502 = 0;
-        }
-    }
-
-    if (counter_658 > 0) {
-        counter_284_658 += 2;
-        if (counter_284_658 - counter_658 > 25){
-            is_op_active = false;
-            steer_type = 3;
-            counter_658 = 0;
-            counter_284_658 = 0;
         }
     }
   }
@@ -250,10 +350,6 @@ int default_rx_hook(CAN_FIFOMailBox_TypeDef *to_push) {
   if ((addr == 626) && (bus_num == 0)) {
     acc_eng_req = (GET_BYTE(to_push, 4) >> 7) & 0x1;
     acc_torq = (GET_BYTE(to_push, 4) & 0x7F) << 8 | GET_BYTE(to_push, 5);
-  }
-
-  if ((addr == 678) && (bus_num == 0)) {
-    steer_type = 1; // GET_BYTE(to_push, 6);
   }
 
   if ((addr == 500) && (bus_num == 1)) {

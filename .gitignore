@@ -11,6 +11,8 @@ a.out
 dist/
 pandacan.egg-info/
 board/obj/
+board/generated_dependencies/
+harness/h_ramped
 examples/output.csv
 .DS_Store
 .vscode
